@@ -1,0 +1,102 @@
+#!/bin/zsh
+# Changes to the macOS search bar, on or off. Each on or off restarts Siri AI once.
+#   on [feature]    everything, or one feature, now and at every login
+#   off [feature]   everything (Apple's own job goes back), or one feature
+#   status          what is running
+#   login           what the login item runs
+# Features: suffixes (30K usd cny), search-label ("Search", not "Search or Ask")
+here=${0:A:h}
+domain=gui/$UID
+job=$domain/com.apple.campo
+apple=/System/Library/LaunchAgents/com.apple.campo.plist
+ours=$here/state/com.apple.campo.plist
+all=(suffixes search-label)
+features=$here/state/features
+item=io.noahhuang.gaffer
+item_plist=~/Library/LaunchAgents/$item.plist
+
+loaded_from() { launchctl print $job 2>/dev/null | sed -n 's/^\tpath = //p' }
+job_pid() { launchctl print $job 2>/dev/null | sed -n 's/^\tpid = //p' }
+
+patched() { vmmap $(job_pid) 2>/dev/null | grep -qF $here/bin/gaffer.dylib }
+
+swap_to() {
+    [[ -n $(loaded_from) ]] && launchctl bootout $job
+    repeat 50; do [[ -z $(loaded_from) ]] && break; sleep 0.1; done
+    repeat 20; do
+        launchctl bootstrap $domain $1 2>/dev/null
+        [[ $(loaded_from) == $1 ]] && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+# Apple's job as this macOS ships it, started through launch.sh. Nothing is written if Apple's job is not in use.
+write_job() {
+    [[ -f $apple ]] || return 1
+    mkdir -p $here/state
+    cp $apple $ours && chmod 644 $ours
+    plutil -remove Disabled $ours > /dev/null 2>&1
+    plutil -insert ProgramArguments.0 -string $here/launch.sh $ours > /dev/null
+}
+
+patch_on() {
+    write_job || { echo "This macOS has no $apple; nothing changed."; return 1 }
+    swap_to $ours && return 0
+    swap_to $apple
+    echo "launchd refused the patched job; Apple's is back."
+    return 1
+}
+
+chosen=(); [[ -f $features ]] && chosen=(${(s:,:)"$(<$features)"})
+if [[ -n $2 ]]; then
+    for name in ${@[2,-1]}; do
+        (( $all[(Ie)$name] )) || { echo "No feature called $name. There are: $all"; exit 1 }
+        chosen=(${chosen:#$name}); [[ $1 == on ]] && chosen+=($name)
+    done
+elif [[ $1 == on ]]; then chosen=($all)
+fi
+
+case $1 in
+on)
+    if [[ $(csrutil status) == *"status: enabled."* ]]; then
+        echo "System Integrity Protection is on, so macOS will not load this into Siri AI. Nothing changed."; exit 1
+    fi
+    [[ -f $here/bin/gaffer.dylib ]] || { echo "Run make first; nothing changed."; exit 1 }
+    [[ -n $(loaded_from) ]] || { echo "The Siri AI job is not loaded; nothing changed."; exit 1 }
+    mkdir -p $here/state; rm -f $here/state/crashed $here/state/patched_since
+    print -r -- ${(j:,:)chosen} > $features
+    patch_on || exit 1
+    sed "s#@HERE@#$here#" $here/launchd/$item.plist > $item_plist
+    launchctl bootout $domain/$item 2>/dev/null
+    launchctl bootstrap $domain $item_plist
+    sleep 2; $0 status
+    patched ;;
+off)
+    if [[ -n $2 && -n $chosen ]]; then
+        print -r -- ${(j:,:)chosen} > $features
+        rm -f $here/state/patched_since
+        [[ $(loaded_from) == $ours ]] && launchctl kickstart -k $job
+        sleep 2; exec $0 status
+    fi
+    launchctl bootout $domain/$item 2>/dev/null
+    rm -f $item_plist
+    [[ $(loaded_from) == $apple ]] || swap_to $apple || { echo "launchd did not take Apple's job back; log out and in."; exit 1 }
+    rm -f $here/state/patched_since
+    sleep 1; $0 status ;;
+login)
+    [[ -f $here/state/crashed ]] && exit 0
+    repeat 60; do [[ -n $(job_pid) ]] && break; sleep 0.5; done
+    [[ $(loaded_from) == $apple ]] || exit 0
+    rm -f $here/state/patched_since
+    patch_on ;;
+status)
+    pid=$(job_pid)
+    if [[ -z $pid ]]; then echo "Siri AI is not running."
+    elif patched; then echo "On: Siri AI (pid $pid) runs with $(<$features)."
+    elif [[ -n $(loaded_from) && $(loaded_from) != $apple ]]; then echo "Siri AI (pid $pid) was started by $(loaded_from), not from this folder."
+    else echo "Off: Siri AI (pid $pid) runs as Apple ships it."; fi
+    [[ -f $here/state/crashed ]] && echo "Turned off by a crash: $(<$here/state/crashed)"
+    [[ -f $item_plist ]] && echo "Login item: installed." || echo "Login item: none." ;;
+*) sed -n '2,7p' $0; exit 1 ;;
+esac
